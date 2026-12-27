@@ -47,7 +47,16 @@ function png() {
   out.hash = (await page.textContent('#pane')).slice(0, 200);
   // real drag/drop of a nested folder via DataTransfer is not simulable with entries; see README.
   console.log(JSON.stringify(out, null, 1));
+  const fails = [];
+  const expect = (c, m) => { if (!c) fails.push(m); };
+  expect(out.rows.length === 4, 'four rows listed');
+  expect(out.sel0.canvasOrImg >= 1, 'PSD shows a rendered preview');
+  expect(out.sel1.canvasOrImg >= 1, 'PNG shows an image');
+  expect(/hello/.test(out.sel2.pane), 'text file content shown');
+  expect(/⛔|executable|Windows|PE/i.test(out.sel3.head) && /danger|⛔/.test(out.sel3.head + ''), 'PE named .jpg shows a danger warning');
+  expect(/[0-9a-f]{64}/.test(out.hash), 'SHA-256 hash shown');
+  if (fails.length) console.log('ASSERTION FAILURES:', fails);
   console.log('console/page errors:', bad, 'network requests:', reqs);
   await browser.close();
-  process.exit(bad.length || reqs.length ? 1 : 0);
+  process.exit(bad.length || reqs.length || fails.length ? 1 : 0);
 })();

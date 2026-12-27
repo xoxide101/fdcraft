@@ -37,8 +37,11 @@
     var PAGE = 4096, off = 0, wrap = el('div', { class: 'hexwrap' }), pre = el('pre', { class: 'hexview' }), status = el('span', { class: 'note' });
     var goto = el('input', { type: 'text', placeholder: 'offset (hex 0x… or dec)', 'aria-label': 'Go to offset', size: 18 });
     var prev = el('button', { type: 'button', text: '◀ Prev' }), next = el('button', { type: 'button', text: 'Next ▶' });
+    var seq = 0;
     function load() {
-      blob.slice(off, off + PAGE).arrayBuffer().then(function (buf) {
+      var mine = ++seq, at = off;
+      blob.slice(at, at + PAGE).arrayBuffer().then(function (buf) {
+        if (mine !== seq) return;
         var b = new Uint8Array(buf), lines = [];
         for (var o = 0; o < b.length; o += 16) {
           var hx = '', as = '';
@@ -47,11 +50,11 @@
             else hx += '   ';
             if (i === 7) hx += ' ';
           }
-          lines.push(('00000000' + (off + o).toString(16)).slice(-8) + '  ' + hx + ' |' + as + '|');
+          lines.push(('00000000' + (at + o).toString(16)).slice(-8) + '  ' + hx + ' |' + as + '|');
         }
         pre.textContent = lines.join('\n') || '(empty)';
-        status.textContent = ' ' + off.toLocaleString() + ' – ' + (off + b.length).toLocaleString() + ' of ' + blob.size.toLocaleString() + ' bytes';
-        prev.disabled = off === 0; next.disabled = off + PAGE >= blob.size;
+        status.textContent = ' ' + at.toLocaleString() + ' – ' + (at + b.length).toLocaleString() + ' of ' + blob.size.toLocaleString() + ' bytes';
+        prev.disabled = at === 0; next.disabled = at + PAGE >= blob.size;
       });
     }
     prev.onclick = function () { off = Math.max(0, off - PAGE); load(); };
@@ -90,36 +93,39 @@
   }
 
   // ---------- Text ----------
-  function parseCSVLine(l) {
-    var out = [], cur = '', q = false;
-    for (var i = 0; i < l.length; i++) {
-      var c = l[i];
-      if (q) { if (c === '"' && l[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
+  function parseCSV(text, delim) {
+    var rows = [], row = [], cur = '', q = false, i, c;
+    for (i = 0; i < text.length; i++) {
+      c = text[i];
+      if (q) { if (c === '"' && text[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
       else if (c === '"') q = true;
-      else if (c === ',' || c === '\t') { out.push(cur); cur = ''; }
-      else cur += c;
+      else if (c === delim) { row.push(cur); cur = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(cur); cur = ''; if (row.length > 1 || row[0].trim()) rows.push(row); row = [];
+      } else cur += c;
     }
-    out.push(cur); return out;
+    row.push(cur); if (row.length > 1 || row[0].trim()) rows.push(row);
+    return rows;
   }
-  function csvTable(text) {
-    var rows = text.split(/\r?\n/).filter(function (r) { return r.trim(); }), cap = 2000;
+  function csvTable(text, delim) {
+    var rows = parseCSV(text, delim), cap = 2000;
     var tbl = el('table', { class: 'csvtable' }), head = el('tr');
-    parseCSVLine(rows[0] || '').forEach(function (c) { head.appendChild(el('th', { text: c })); });
+    (rows[0] || []).forEach(function (c) { head.appendChild(el('th', { text: c })); });
     tbl.appendChild(el('thead', null, [head]));
     var body = el('tbody');
-    rows.slice(1, cap + 1).forEach(function (r) { var tr = el('tr'); parseCSVLine(r).forEach(function (c) { tr.appendChild(el('td', { text: c })); }); body.appendChild(tr); });
+    rows.slice(1, cap + 1).forEach(function (r) { var tr = el('tr'); r.forEach(function (c) { tr.appendChild(el('td', { text: c })); }); body.appendChild(tr); });
     tbl.appendChild(body);
     var w = el('div', { class: 'csvwrap' }, [tbl]);
     if (rows.length > cap + 1) w.appendChild(note('Showing first ' + cap + ' of ' + rows.length + ' rows.'));
     return w;
-  }
-  function textView(blob, info) {
+  }  function textView(blob, info) {
     var enc = info.encoding || 'utf-8';
     return readText(blob, enc).then(function (text) {
       var w = el('div');
       if (blob.size > TEXT_LIMIT) w.appendChild(note('Showing the first ' + fmtSize(TEXT_LIMIT) + ' of ' + fmtSize(blob.size) + '. Use the Hex tab to page through the rest.', 'warn'));
       var body = el('pre', { class: 'textview', text: text });
-      var isCSV = info.ext === 'csv' || info.ext === 'tsv', isJSON = info.id === 'json';
+      var isCSV = info.ext === 'csv' || info.ext === 'tsv', isJSON = info.id === 'json' || info.ext === 'json';
       if (isJSON || isCSV) {
         var bar = el('div', { class: 'toolbar' }), raw = el('button', { type: 'button', text: 'Raw' }), nice = el('button', { type: 'button', text: isJSON ? 'Pretty' : 'Table' });
         var holder = el('div', null, [body]);
@@ -127,7 +133,7 @@
         nice.onclick = function () {
           holder.textContent = '';
           if (isJSON) { try { holder.appendChild(el('pre', { class: 'textview', text: JSON.stringify(JSON.parse(text), null, 2) })); } catch (e) { holder.appendChild(note('Not valid JSON (file may be truncated): ' + e.message, 'warn')); } }
-          else holder.appendChild(csvTable(text));
+          else holder.appendChild(csvTable(text, info.ext === 'tsv' ? '\t' : ','));
         };
         bar.appendChild(raw); bar.appendChild(nice); w.appendChild(bar); w.appendChild(holder);
         nice.click();
@@ -161,7 +167,7 @@
     return w;
   }
   function imageView(blob, info, ctx) {
-    if (info.id === 'tiff' || /^raw-/.test(info.id) || info.id === 'heic' || info.id === 'jxl' || info.id === 'jxl2' || info.id === 'dds' || info.id === 'exr' || info.id === 'icns') {
+    if (info.id === 'tiff' || /^(raw-|ext-)/.test(info.id) || info.id === 'cr3' || info.id === 'heic' || info.id === 'jxl' || info.id === 'jxl2' || info.id === 'dds' || info.id === 'exr' || info.id === 'icns') {
       return imageFromBlob(blob, info, ctx).then(wrapImg, function () { return embeddedFallback(blob, info, ctx, 'The browser cannot decode ' + info.typeName + ' directly. '); });
     }
     return imageFromBlob(blob, info, ctx).then(wrapImg, function (e) {
@@ -231,7 +237,7 @@
       return global.FDZip.list(blob).then(function (r) {
         var w = el('div'), tbl = el('table', { class: 'csvtable' });
         var tot = r.entries.reduce(function (a, e) { return a + e.size; }, 0), enc = r.entries.filter(function (e) { return e.encrypted; }).length;
-        w.appendChild(note(r.entries.length + ' entries · ' + fmtSize(tot) + ' uncompressed' + (enc ? ' · ' + enc + ' encrypted' : '') + (r.truncated ? ' · list truncated' : '') + '. Click Open on an entry to analyse it as its own file.'));
+        w.appendChild(note(r.entries.length + ' entries · ' + fmtSize(tot) + ' uncompressed' + (enc ? ' · ' + enc + ' encrypted' : '') + (r.truncated ? ' · list truncated' : '') + (r.entries.length > 3000 ? ' · showing the first 3000' : '') + '. Click Open on an entry to analyse it as its own file.'));
         tbl.appendChild(el('thead', null, [el('tr', null, ['Name', 'Size', 'Packed', ''].map(function (h) { return el('th', { text: h }); }))]));
         var body = el('tbody');
         r.entries.slice(0, 3000).forEach(function (e) {
@@ -266,6 +272,13 @@
     }
     return out;
   }
+  function odfText(bytes) {
+    var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(bytes), 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new Error('XML parse error');
+    var ps = doc.getElementsByTagName('text:p'), out = [];
+    for (var i = 0; i < ps.length && i < 20000; i++) out.push(ps[i].textContent);
+    return out;
+  }
   function zipEntryBytes(blob, name) {
     return global.FDZip.list(blob).then(function (r) {
       var e = r.entries.filter(function (x) { return x.name === name; })[0];
@@ -276,10 +289,17 @@
   function docView(blob, info, ctx) {
     var id = info.id, p;
     if (id === 'docx') p = zipEntryBytes(blob, 'word/document.xml').then(function (b) { return xmlText(b, 'w:p', 'w:t'); });
-    else if (id === 'odf') p = zipEntryBytes(blob, 'content.xml').then(function (b) { return xmlText(b, 'text:p', 'text:span').length ? xmlText(b, 'text:p', 'text:p') : []; });
+    else if (id === 'odf') p = zipEntryBytes(blob, 'content.xml').then(function (b) { return odfText(b); });
     else if (id === 'pptx') p = global.FDZip.list(blob).then(function (r) {
       var slides = r.entries.filter(function (e) { return /^ppt\/slides\/slide\d+\.xml$/.test(e.name); }).sort(function (a, b) { return parseInt(a.name.match(/\d+/)[0], 10) - parseInt(b.name.match(/\d+/)[0], 10); }).slice(0, 200);
-      return Promise.all(slides.map(function (e, i) { return global.FDZip.extract(blob, e).then(function (b) { return ['— Slide ' + (i + 1) + ' —'].concat(xmlText(b, 'a:p', 'a:t')); }); })).then(function (a) { return [].concat.apply([], a); });
+      var budget = 32 * 1024 * 1024, out = [], chain = Promise.resolve();
+      slides.forEach(function (e, i) {
+        chain = chain.then(function () {
+          budget -= e.size; if (budget < 0) throw new Error('slides exceed the 32 MB extraction limit');
+          return global.FDZip.extract(blob, e).then(function (b) { out = out.concat(['— Slide ' + (i + 1) + ' —'], xmlText(b, 'a:p', 'a:t')); });
+        });
+      });
+      return chain.then(function () { return out; });
     });
     else if (id === 'xlsx') p = xlsxRows(blob);
     else if (id === 'rtf') p = readText(blob).then(function (t) { return t.replace(/\\par[d]?/g, '\n').replace(/\{\\\*[^{}]*\}/g, '').replace(/\\'[0-9a-f]{2}/g, '?').replace(/\\[a-z]+-?\d* ?/gi, '').replace(/[{}]/g, '').split(/\n/); });
@@ -294,7 +314,8 @@
   function xlsxRows(blob) {
     return global.FDZip.list(blob).then(function (r) {
       var byName = {}; r.entries.forEach(function (e) { byName[e.name] = e; });
-      var sheet = byName['xl/worksheets/sheet1.xml']; if (!sheet) throw new Error('sheet1.xml not found');
+      return firstSheetName(blob, byName).then(function (sname) {
+      var sheet = byName[sname]; if (!sheet) throw new Error('worksheet not found');
       return Promise.all([byName['xl/sharedStrings.xml'] ? global.FDZip.extract(blob, byName['xl/sharedStrings.xml']) : Promise.resolve(null), global.FDZip.extract(blob, sheet)]).then(function (x) {
         var shared = x[0] ? xmlText(x[0], 'si', 't') : [];
         var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[1]), 'application/xml');
@@ -302,6 +323,8 @@
         for (var i = 0; i < rows.length && i < 500; i++) {
           var cells = rows[i].getElementsByTagName('c'), vals = [];
           for (var j = 0; j < cells.length; j++) {
+            var ref = /^([A-Z]+)/.exec(cells[j].getAttribute('r') || '');
+            if (ref) { var col = 0; for (var q = 0; q < ref[1].length; q++) col = col * 26 + ref[1].charCodeAt(q) - 64; col--; if (col < 16384) while (vals.length < col) vals.push(''); }
             var v = cells[j].getElementsByTagName('v')[0], t = cells[j].getAttribute('t');
             var is = cells[j].getElementsByTagName('t')[0];
             vals.push(t === 's' && v ? (shared[+v.textContent] || '') : v ? v.textContent : is ? is.textContent : '');
@@ -310,6 +333,19 @@
         }
         return out;
       });
+      });
+    });
+  }
+  function firstSheetName(blob, byName) {
+    if (!byName['xl/workbook.xml'] || !byName['xl/_rels/workbook.xml.rels']) return Promise.resolve('xl/worksheets/sheet1.xml');
+    return Promise.all([global.FDZip.extract(blob, byName['xl/workbook.xml']), global.FDZip.extract(blob, byName['xl/_rels/workbook.xml.rels'])]).then(function (x) {
+      var wb = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[0]), 'application/xml');
+      var rel = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[1]), 'application/xml');
+      var sh = wb.getElementsByTagName('sheet')[0]; if (!sh) return 'xl/worksheets/sheet1.xml';
+      var rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+      var rs = rel.getElementsByTagName('Relationship');
+      for (var i = 0; i < rs.length; i++) if (rs[i].getAttribute('Id') === rid) { var tg = rs[i].getAttribute('Target'); return tg.charAt(0) === '/' ? tg.slice(1) : 'xl/' + tg; }
+      return 'xl/worksheets/sheet1.xml';
     });
   }
 
@@ -371,7 +407,10 @@
         prog.remove(); out.textContent = '';
         var t = el('table', { class: 'csvtable' });
         [['SHA-256', h.sha256], ['SHA-1', h.sha1], ['MD5', h.md5], ['CRC32', h.crc32]].forEach(function (r) {
-          var cp = el('button', { type: 'button', text: 'Copy' }); cp.onclick = function () { if (navigator.clipboard) navigator.clipboard.writeText(r[1]); cp.textContent = 'Copied'; };
+          var cp = el('button', { type: 'button', text: 'Copy' }); cp.onclick = function () {
+            if (!navigator.clipboard) { cp.textContent = 'Copy unavailable'; return; }
+            navigator.clipboard.writeText(r[1]).then(function () { cp.textContent = 'Copied'; }, function () { cp.textContent = 'Copy failed'; });
+          };
           t.appendChild(el('tr', null, [el('th', { text: r[0] }), el('td', { class: 'mono', text: r[1] }), el('td', null, [cp])]));
         });
         out.appendChild(t);
@@ -404,7 +443,7 @@
     if (id === 'epub' || id === 'ooxml' || id === 'vsdx') return embeddedFallback(blob, info, ctx, '');
     if (c === 'executable') return executableView(blob, info);
     if (id === 'sqlite') return sqliteView(blob, info);
-    if (c === 'text' || c === 'code' || c === 'data') return textView(blob, info);
+    if ((c === 'text' || c === 'code' || c === 'data') && info.encoding) return textView(blob, info);
     return Promise.resolve(unsupported(info, 'No viewer for this type yet.'));
   }
 

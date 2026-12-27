@@ -35,11 +35,38 @@
     return { version: version, channels: u16(head, 12), height: u32(head, 14), width: u32(head, 18), depth: u16(head, 22), mode: u16(head, 24) };
   }
 
+  function readSlice(blob, start, len) {
+    return blob.slice(start, start + len).arrayBuffer().then(function (b) {
+      if (b.byteLength !== len) throw new Error('PSD is truncated.');
+      return new Uint8Array(b);
+    });
+  }
+
+  // PackBits row: must consume exactly [p, end) and produce exactly w pixels.
+  function unpackRow(d, p, end, plane, o, w) {
+    var x = 0, hd, n, v, k;
+    while (p < end && x < w) {
+      hd = d[p++];
+      if (hd < 128) {
+        n = hd + 1;
+        if (p + n > end || x + n > w) throw new Error('PSD RLE data is corrupt.');
+        for (k = 0; k < n; k++) plane[o + x++] = d[p++];
+      } else if (hd > 128) {
+        n = 257 - hd;
+        if (p >= end || x + n > w) throw new Error('PSD RLE data is corrupt.');
+        v = d[p++];
+        for (k = 0; k < n; k++) plane[o + x++] = v;
+      }
+    }
+    if (x !== w) throw new Error('PSD RLE row is shorter than the image width.');
+  }
+
   function psdComposite(blob) {
     var meta, big;
     return blob.slice(0, 26).arrayBuffer().then(function (hb) {
       meta = readPSDMeta(new Uint8Array(hb));
       big = meta.version === 2;
+      if (!meta.width || !meta.height || meta.channels < 1 || meta.channels > 56) throw new Error('PSD header has invalid dimensions or channel count.');
       if (meta.width * meta.height > MAX_PIXELS) throw new Error('Image is larger than ' + MAX_PIXELS / 1e6 + ' megapixels; refusing to decode.');
       if (meta.depth !== 8) throw new Error('Only 8-bit PSD composites are decoded (this file is ' + meta.depth + '-bit).');
       if (meta.mode !== 3 && meta.mode !== 1) throw new Error('Colour mode ' + meta.mode + ' (e.g. CMYK/Lab/indexed) is not decoded yet.');
@@ -54,32 +81,47 @@
         return blob.slice(pos, pos + lw).arrayBuffer().then(function (lb) {
           var l = new Uint8Array(lb), lmLen = big ? u32(l, 4) : u32(l, 0);
           pos += lw + lmLen;
-          return blob.slice(pos).arrayBuffer();
+          return readSlice(blob, pos, 2).then(function (cb2) { return { pos: pos, comp: u16(cb2, 0) }; });
         });
       });
-    }).then(function (ib) {
-      var d = new Uint8Array(ib), comp = u16(d, 0), w = meta.width, h = meta.height, ch = Math.min(meta.channels, 4);
-      var planes = [], p = 2, c, y;
-      if (comp === 0) {
-        for (c = 0; c < ch; c++) { planes.push(d.subarray(p, p + w * h)); p += w * h; }
-      } else if (comp === 1) {
-        var cw = big ? 4 : 2, total = meta.channels * h, counts = new Array(total), i;
-        for (i = 0; i < total; i++) counts[i] = big ? u32(d, p + i * 4) : u16(d, p + i * 2);
-        p += total * cw;
-        for (c = 0; c < meta.channels; c++) {
-          var plane = new Uint8Array(w * h);
-          for (y = 0; y < h; y++) {
-            var n = counts[c * h + y], end = p + n, o = y * w, x = 0;
-            while (p < end && x < w) {
-              var hd = d[p++]; if (hd > 127) hd -= 256;
-              if (hd >= 0) { for (var k = 0; k <= hd && x < w; k++) plane[o + x++] = d[p++]; }
-              else if (hd > -128) { var v = d[p++]; for (var m = 0; m < 1 - hd && x < w; m++) plane[o + x++] = v; }
-            }
-            p = end;
-          }
-          if (c < ch) planes.push(plane);
+    }).then(function (st) {
+      var w = meta.width, h = meta.height, ch = meta.mode === 1 ? Math.min(meta.channels, 2) : Math.min(meta.channels, 4);
+      var need = meta.mode === 1 ? 1 : 3;
+      if (meta.channels < need) throw new Error('PSD declares too few channels for its colour mode.');
+      var p = st.pos + 2, size = blob.size;
+      if (st.comp === 0) {
+        var rawLen = ch * w * h;
+        if (p + rawLen > size) throw new Error('PSD is truncated: composite image data is incomplete.');
+        return readSlice(blob, p, rawLen).then(function (d) {
+          var planes = [];
+          for (var c = 0; c < ch; c++) planes.push(d.subarray(c * w * h, (c + 1) * w * h));
+          return planes;
+        });
+      }
+      if (st.comp !== 1) throw new Error('Composite uses compression ' + st.comp + ' (ZIP) which is not decoded yet.');
+      var cw = big ? 4 : 2, rows = ch * h, tableAll = meta.channels * h * cw, maxRow = w + Math.ceil(w / 128) + 2;
+      if (p + tableAll > size) throw new Error('PSD is truncated: RLE row table is incomplete.');
+      return readSlice(blob, p, rows * cw).then(function (tb) {
+        var counts = new Array(rows), total = 0, i;
+        for (i = 0; i < rows; i++) {
+          counts[i] = big ? u32(tb, i * 4) : u16(tb, i * 2);
+          if (counts[i] > maxRow) throw new Error('PSD has an invalid RLE row length.');
+          total += counts[i];
         }
-      } else throw new Error('Composite uses compression ' + comp + ' (ZIP) which is not decoded yet.');
+        var dataStart = p + tableAll;
+        if (dataStart + total > size) throw new Error('PSD is truncated: RLE image data is incomplete.');
+        return readSlice(blob, dataStart, total).then(function (d) {
+          var planes = [], q = 0, c, y;
+          for (c = 0; c < ch; c++) {
+            var plane = new Uint8Array(w * h);
+            for (y = 0; y < h; y++) { var n = counts[c * h + y]; unpackRow(d, q, q + n, plane, y * w, w); q += n; }
+            planes.push(plane);
+          }
+          return planes;
+        });
+      });
+    }).then(function (planes) {
+      var w = meta.width, h = meta.height;
       var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
       var ctx = cv.getContext('2d'), img = ctx.createImageData(w, h), px = img.data, n2 = w * h, j;
       for (j = 0; j < n2; j++) {
@@ -158,9 +200,9 @@
       var b = new Uint8Array(buf), starts = [], i;
       for (i = 0; i + 3 < b.length; i++) if (b[i] === 0xff && b[i + 1] === 0xd8 && b[i + 2] === 0xff) starts.push(i);
       if (!starts.length) throw new Error('No embedded JPEG found.');
-      var spans = starts.map(function (s, idx) { return { s: s, e: idx + 1 < starts.length ? starts[idx + 1] : b.length }; });
-      spans.sort(function (a, c) { return (c.e - c.s) - (a.e - a.s); });
-      spans = spans.filter(function (x) { return x.e - x.s > 2048; }).slice(0, 6);
+      // A JPEG can embed its own EXIF thumbnail, so the next SOI is not the end of the current one.
+      // Browsers ignore data after EOI, so each candidate runs to the end of the scanned window.
+      var spans = starts.filter(function (s) { return b.length - s > 2048; }).slice(0, 12).map(function (s) { return { s: s, e: b.length }; });
       if (!spans.length) throw new Error('Only tiny embedded JPEGs found.');
       return Promise.all(spans.map(function (sp) {
         var url = blobURL(b.subarray(sp.s, sp.e), 'image/jpeg');

@@ -16,7 +16,7 @@
     return blob.slice(blob.size - tailLen).arrayBuffer().then(function (tb) {
       var t = new Uint8Array(tb), eocd = -1, i;
       for (i = t.length - 22; i >= 0; i--) {
-        if (t[i] === 0x50 && t[i + 1] === 0x4b && t[i + 2] === 5 && t[i + 3] === 6) { eocd = i; break; }
+        if (t[i] === 0x50 && t[i + 1] === 0x4b && t[i + 2] === 5 && t[i + 3] === 6 && i + 22 + u16(t, i + 20) === t.length) { eocd = i; break; }
       }
       if (eocd < 0) throw new Error('No ZIP end-of-central-directory record found (truncated or not a ZIP).');
       var count = u16(t, eocd + 10), cdSize = u32(t, eocd + 12), cdOff = u32(t, eocd + 16);
@@ -51,12 +51,19 @@
       if (u32(h, 0) !== 0x04034b50) throw new Error('Bad local header.');
       var start = entry.offset + 30 + u16(h, 26) + u16(h, 28);
       var data = blob.slice(start, start + entry.csize);
-      if (entry.method === 0) return data.arrayBuffer().then(function (x) { return new Uint8Array(x); });
+      if (entry.method === 0) return data.arrayBuffer().then(function (x) { return checked(new Uint8Array(x), entry); });
       if (entry.method !== 8) throw new Error('Unsupported compression method ' + entry.method + '.');
       if (typeof DecompressionStream === 'undefined') throw new Error('This browser lacks DecompressionStream.');
       var ds = data.stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      return readLimited(ds, Math.min(MAX_ENTRY_BYTES, Math.max(entry.size, 1) + 1024));
+      return readLimited(ds, entry.size).then(function (out) { return checked(out, entry); });
     });
+  }
+
+  function checked(out, entry) {
+    if (out.length !== entry.size) throw new Error('Entry length does not match the central directory (corrupt ZIP).');
+    if (!global.FDHash) throw new Error('Hash module missing; cannot verify entry.');
+    if (parseInt(global.FDHash.hashBytes(out, ['crc32']).crc32, 16) !== entry.crc) throw new Error('CRC mismatch: entry is corrupt.');
+    return out;
   }
 
   function readLimited(stream, limit) {

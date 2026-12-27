@@ -6,9 +6,11 @@ const H = require('../js/hash.js');
 const D = require('../js/detect.js');
 
 let pass = 0, fail = 0;
+const pending = [];
 function t(name, fn) {
-  try { fn(); pass++; console.log('ok   ' + name); }
-  catch (e) { fail++; console.log('FAIL ' + name + '\n     ' + e.message); }
+  const done = () => { pass++; console.log('ok   ' + name); };
+  const bad = e => { fail++; console.log('FAIL ' + name + '\n     ' + (e && e.message)); };
+  try { const r = fn(); if (r && r.then) pending.push(r.then(done, bad)); else done(); } catch (e) { bad(e); }
 }
 const B = (...a) => Uint8Array.from(a);
 const ascii = s => Uint8Array.from(Buffer.from(s, 'latin1'));
@@ -27,7 +29,7 @@ t('hashes match node crypto for many lengths', () => {
 t('sha256 NIST "abc"', () => assert.strictEqual(H.hashBytes(ascii('abc'), ['sha256']).sha256, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'));
 t('crc32 "123456789"', () => assert.strictEqual(H.hashBytes(ascii('123456789'), ['crc32']).crc32, 'cbf43926'));
 t('chunked update equals one-shot', () => {
-  const buf = crypto.randomBytes(10000);
+  const buf = crypto.randomBytes(4 * 1024 * 1024 + 4097);
   const s = H.ALGOS; const one = H.hashBytes(new Uint8Array(buf));
   // chunked path via hashBlob
   const blob = new Blob([buf]);
@@ -57,7 +59,7 @@ t('ftyp brands', () => {
   const f = (b) => an(pad(cat(B(0, 0, 0, 24), ascii('ftyp' + b)), 32), 'f');
   assert.strictEqual(f('heic').id, 'heic'); assert.strictEqual(f('isom').id, 'mp4'); assert.strictEqual(f('M4A ').id, 'm4a');
 });
-function zipEntry(name, data) { return cat(B(0x50, 0x4b, 3, 4), pad(B(20, 0), 22), B(name.length, 0, 0, 0), ascii(name), ascii(data)); }
+function zipEntry(name, data) { const h = pad(B(20, 0), 22); h[14] = data.length; h[18] = data.length; return cat(B(0x50, 0x4b, 3, 4), h, B(name.length, 0, 0, 0), ascii(name), ascii(data)); }
 t('ZIP flavours', () => {
   assert.strictEqual(an(cat(zipEntry('[Content_Types].xml', 'x'), zipEntry('word/document.xml', 'x')), 'a.docx').id, 'docx');
   assert.strictEqual(an(cat(zipEntry('[Content_Types].xml', 'x'), zipEntry('xl/workbook.xml', 'x')), 'a.xlsx').id, 'xlsx');
@@ -87,4 +89,55 @@ t('empty, unknown, tiny and garbage inputs never throw', () => {
     for (let n = 0; n <= sig.length; n++) an(sig.subarray(0, n), 'trunc.bin');
 });
 
-setTimeout(() => { console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0); }, 200);
+// ---- zip.js: CRC, stored-size, comment handling
+const Z = require('../js/zip.js');
+const zlib = require('zlib');
+function crc(b) { return parseInt(H.hashBytes(new Uint8Array(b), ['crc32']).crc32, 16) >>> 0; }
+function mkZip(name, data, opts) {
+  opts = opts || {};
+  const nm = Buffer.from(name), raw = Buffer.from(data), comp = opts.deflate ? zlib.deflateRawSync(raw) : raw;
+  const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(opts.deflate ? 8 : 0, 8);
+  lh.writeUInt32LE(opts.badCrc ? 1 : crc(raw), 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(raw.length, 22); lh.writeUInt16LE(nm.length, 26);
+  const cd = Buffer.alloc(46); cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(opts.deflate ? 8 : 0, 10);
+  cd.writeUInt32LE(opts.badCrc ? 1 : crc(raw), 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(raw.length, 24); cd.writeUInt16LE(nm.length, 28);
+  const local = Buffer.concat([lh, nm, comp]), cdir = Buffer.concat([cd, nm]);
+  const eo = Buffer.alloc(22); eo.writeUInt32LE(0x06054b50, 0); eo.writeUInt16LE(1, 8); eo.writeUInt16LE(1, 10); eo.writeUInt32LE(cdir.length, 12); eo.writeUInt32LE(local.length, 16);
+  const cm = Buffer.from(opts.comment || ''); eo.writeUInt16LE(cm.length, 20);
+  return Buffer.concat([local, cdir, eo, cm]);
+}
+t('zip: stored and deflate entries extract and verify', async () => {
+  for (const deflate of [false, true]) {
+    const b = new Blob([mkZip('a.txt', 'hello hello hello', { deflate })]);
+    const r = await Z.list(b); assert.strictEqual(r.entries.length, 1);
+    assert.strictEqual(Buffer.from(await Z.extract(b, r.entries[0])).toString(), 'hello hello hello');
+  }
+});
+t('zip: archive comment containing an EOCD signature is skipped', async () => {
+  const fake = Buffer.concat([Buffer.from([0x50, 0x4b, 5, 6]), Buffer.alloc(26)]);
+  const r = await Z.list(new Blob([mkZip('a.txt', 'x', { comment: fake.toString('latin1') })]));
+  assert.strictEqual(r.entries[0].name, 'a.txt');
+});
+t('zip: CRC mismatch is rejected', async () => {
+  const b = new Blob([mkZip('a.txt', 'abcdef', { badCrc: true })]);
+  const r = await Z.list(b);
+  await assert.rejects(Z.extract(b, r.entries[0]));
+});
+
+// ---- detect: heuristics tightened after review
+t('SVG must have <svg> as root; a plain-text mention is not SVG', () => {
+  assert.strictEqual(an(ascii('<?xml version="1.0"?>\n<!-- c -->\n<svg xmlns="http://www.w3.org/2000/svg"/>'), 'a.svg').id, 'svg');
+  assert.notStrictEqual(an(ascii('see <svg> in the spec\n'), 'a.txt').id, 'svg');
+});
+t('.ai extension alone does not make a file Illustrator', () => {
+  assert.notStrictEqual(an(ascii('%PDF-1.5\n1 0 obj'), 'a.ai').id, 'ai');
+});
+
+// ---- previews: PSD bounds
+t('PSD composite: truncated raw data is rejected, not allocated', async () => {
+  const P = require('../js/previews.js');
+  const hdr = Buffer.alloc(26); hdr.write('8BPS', 0); hdr.writeUInt16BE(1, 4); hdr.writeUInt16BE(3, 12); hdr.writeUInt32BE(1000, 14); hdr.writeUInt32BE(1000, 18); hdr.writeUInt16BE(8, 22); hdr.writeUInt16BE(3, 24);
+  const file = new Blob([Buffer.concat([hdr, Buffer.alloc(12), Buffer.alloc(2), Buffer.alloc(100)])]);
+  await assert.rejects(P.psdComposite(file));
+});
+
+Promise.all(pending).then(() => { console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0); });
