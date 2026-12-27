@@ -210,23 +210,30 @@
       // Browsers ignore data after EOI, so each candidate runs to the end of the scanned window.
       var spans = starts.filter(function (s) { return b.length - s > 2048; }).slice(0, 12).map(function (s) { return { s: s, e: b.length }; });
       if (!spans.length) throw new Error('Only tiny embedded JPEGs found.');
-      return Promise.all(spans.map(function (sp) {
-        var url = blobURL(b.subarray(sp.s, sp.e), 'image/jpeg');
+      // Probe one candidate at a time so only one decoder and one extra copy are alive at once.
+      var best = null;
+      function probe(n) {
+        if (n >= spans.length) return Promise.resolve();
+        var sp = spans[n], url = blobURL(b.subarray(sp.s, sp.e), 'image/jpeg');
         return new Promise(function (res) {
           var im = new Image();
           im.onload = function () { res({ url: url, w: im.naturalWidth, h: im.naturalHeight }); };
           im.onerror = function () { URL.revokeObjectURL(url); res(null); };
           im.src = url;
+        }).then(function (r) {
+          if (r) {
+            if (!best || r.w * r.h > best.w * best.h) { if (best) URL.revokeObjectURL(best.url); best = r; }
+            else URL.revokeObjectURL(r.url);
+          }
+          return probe(n + 1);
         });
-      })).then(function (rs) {
-        rs = rs.filter(Boolean).sort(function (a, c) { return c.w * c.h - a.w * a.h; });
-        rs.slice(1).forEach(function (x) { URL.revokeObjectURL(x.url); });
-        if (!rs.length) throw new Error('Embedded JPEG data did not decode.');
-        return { url: rs[0].url, label: 'Largest JPEG preview embedded in the file (' + rs[0].w + '×' + rs[0].h + '). Not a full decode of the original data.', tier: 'Embedded preview' };
+      }
+      return probe(0).then(function () {
+        if (!best) throw new Error('Embedded JPEG data did not decode.');
+        return { url: best.url, label: 'Largest JPEG preview embedded in the file (' + best.w + '×' + best.h + '). Not a full decode of the original data.', tier: 'Embedded preview' };
       });
     });
   }
-
   function firstSuccess(fns) {
     var errs = [];
     return fns.reduce(function (p, fn) {
