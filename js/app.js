@@ -1,17 +1,115 @@
-// fdcraft — app.js (chunk 1: state + file list)
+// fdcraft — app.js
+// State, file list, tabs. Nothing is uploaded; there is no network code here.
 (function () {
   'use strict';
-  var state = { files: [] };
+  var V = FDViewers, el = V.el;
+  var items = [], selected = null, cleanups = [], seq = 0;
 
-  function addFiles(fileList) {
-    var arr = Array.prototype.slice.call(fileList);
-    var pending = arr.map(function (f) {
-      var item = { file: f, result: null, el: null };
-      state.files.push(item);
-      return FDDetect.analyzeFile(f).then(function (res) {
-        item.result = res;
-        renderRow(item);
-      });
+  var $ = function (id) { return document.getElementById(id); };
+  var listEl = $('filelist'), paneEl = $('pane'), tabsEl = $('tabs'), headEl = $('filehead'), emptyEl = $('empty'), dropEl = $('dropzone'), statusEl = $('status');
+  var currentTab = 'preview';
+  var TABS = [['preview', 'Preview'], ['info', 'Info'], ['hashes', 'Hashes'], ['hex', 'Hex'], ['strings', 'Strings']];
+
+  function say(msg) { statusEl.textContent = msg; }
+
+  function addFiles(entries, skipped) {
+    if (!entries.length) { say(skipped ? 'Nothing readable was dropped (' + skipped + ' skipped).' : 'No files found.'); return Promise.resolve(); }
+    var first = null;
+    var jobs = entries.map(function (e) {
+      var it = { id: ++seq, file: e.file, path: e.path || e.file.name, label: e.label, info: null, error: null };
+      items.push(it); if (!first) first = it;
+      return FDDetect.analyzeFile(e.file).then(function (r) { it.info = r; }, function (err) { it.error = err.message || String(err); }).then(renderList);
     });
-    Promise.all(pending).then(renderAll);
+    renderList();
+    say(entries.length + ' file' + (entries.length === 1 ? '' : 's') + ' added' + (skipped ? ' (' + skipped + ' skipped)' : '') + '. Everything stays on this device.');
+    return Promise.all(jobs).then(function () { if (!selected && first) select(first); });
   }
+
+  function sevOf(it) {
+    var w = it.info ? it.info.warnings : [];
+    return w.some(function (x) { return x.level === 'danger'; }) ? 'danger' : w.some(function (x) { return x.level === 'warn'; }) ? 'warn' : 'ok';
+  }
+  function renderList() {
+    emptyEl.hidden = items.length > 0;
+    listEl.textContent = '';
+    items.forEach(function (it) {
+      var sev = it.info ? sevOf(it) : 'pending';
+      var li = el('li', { class: 'row sev-' + sev + (it === selected ? ' sel' : ''), tabindex: '0', role: 'option', 'aria-selected': it === selected ? 'true' : 'false' }, [
+        el('span', { class: 'dot', title: sev }),
+        el('span', { class: 'rname', text: it.label || it.path }),
+        el('span', { class: 'rtype', text: it.error ? 'error' : it.info ? it.info.typeName : '…' }),
+        el('span', { class: 'rsize', text: V.fmtSize(it.file.size) })
+      ]);
+      li.title = it.info ? it.info.reason : '';
+      li.onclick = function () { select(it); };
+      li.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(it); } };
+      listEl.appendChild(li);
+    });
+  }
+
+  function runCleanups() { cleanups.splice(0).forEach(function (f) { try { f(); } catch (e) { /* ignore */ } }); }
+
+  function select(it) {
+    selected = it; renderList(); runCleanups();
+    if (!it.info) { headEl.textContent = ''; paneEl.textContent = it.error ? 'Could not read file: ' + it.error : 'Analysing…'; return; }
+    renderHead(it); renderTabs(); showTab(currentTab);
+  }
+
+  function renderHead(it) {
+    var i = it.info;
+    headEl.textContent = '';
+    headEl.appendChild(el('div', { class: 'hline' }, [el('strong', { text: (it.label || i.name).replace(/[\u202a-\u202e\u2066-\u2069]/g, '\u26a0') }), el('span', { class: 'chip', text: i.typeName }), el('span', { class: 'chip dim', text: V.fmtSize(i.size) })]));
+    i.warnings.forEach(function (w) { headEl.appendChild(el('div', { class: 'warnbar ' + w.level, role: w.level === 'danger' ? 'alert' : 'note', text: (w.level === 'danger' ? '⛔ ' : w.level === 'warn' ? '⚠ ' : 'ℹ ') + w.text })); });
+  }
+
+  function renderTabs() {
+    tabsEl.textContent = '';
+    TABS.forEach(function (t) {
+      var b = el('button', { type: 'button', role: 'tab', 'aria-selected': t[0] === currentTab ? 'true' : 'false', text: t[1] });
+      b.onclick = function () { currentTab = t[0]; renderTabs(); runCleanups(); showTab(t[0]); };
+      tabsEl.appendChild(b);
+    });
+  }
+
+  function showTab(tab) {
+    var it = selected, ctx = { cleanups: cleanups, openFile: function (file, label) { addFiles([{ file: file, path: file.name, label: label }], 0).then(function () { select(items[items.length - 1]); }); } };
+    var my = it.id; paneEl.textContent = 'Loading…';
+    var p;
+    try {
+      if (tab === 'preview') p = V.preview(it.file, it.info, ctx);
+      else if (tab === 'info') p = FDDetect.hexHead(it.file).then(function (h) { return V.infoView(it.info, h); });
+      else if (tab === 'hashes') p = Promise.resolve(V.hashesView(it.file, ctx));
+      else if (tab === 'hex') p = V.hexView(it.file);
+      else p = V.stringsView(it.file);
+    } catch (e) { p = Promise.reject(e); }
+    p.then(function (node) { if (selected && selected.id === my && currentTab === tab) { paneEl.textContent = ''; paneEl.appendChild(node); } },
+      function (e) { if (selected && selected.id === my) paneEl.textContent = 'This viewer failed safely: ' + (e && e.message || e) + '. Try the Hex tab.'; });
+  }
+
+  // Small helper for the Info tab.
+  FDDetect.hexHead = function (file) {
+    return file.slice(0, 32).arrayBuffer().then(function (b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(' '); });
+  };
+
+  // ---- intake wiring
+  var depth = 0;
+  window.addEventListener('dragenter', function (e) { e.preventDefault(); depth++; dropEl.classList.add('over'); });
+  window.addEventListener('dragleave', function () { depth = Math.max(0, depth - 1); if (!depth) dropEl.classList.remove('over'); });
+  window.addEventListener('dragover', function (e) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('drop', function (e) {
+    e.preventDefault(); depth = 0; dropEl.classList.remove('over');
+    say('Reading dropped items…');
+    FDIntake.fromDataTransfer(e.dataTransfer).then(function (r) { return addFiles(r.files, r.skipped); });
+  });
+  $('pick').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
+  $('pickdir').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
+  $('btn-files').onclick = function () { $('pick').click(); };
+  $('btn-folder').onclick = function () { $('pickdir').click(); };
+  $('btn-clear').onclick = function () { runCleanups(); items = []; selected = null; paneEl.textContent = ''; headEl.textContent = ''; tabsEl.textContent = ''; renderList(); say('Cleared.'); };
+  window.addEventListener('paste', function (e) {
+    var fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) addFiles(FDIntake.fromFileList(fs).files, 0);
+  });
+
+  window.FDApp = { addFiles: addFiles, _items: function () { return items; } };
+  renderList();
+})();
