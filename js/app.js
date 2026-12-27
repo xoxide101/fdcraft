@@ -43,25 +43,37 @@
     return w.some(function (x) { return x.level === 'danger'; }) ? 'danger' : w.some(function (x) { return x.level === 'warn'; }) ? 'warn' : 'ok';
   }
   function label(s) { return String(s).replace(/[\u202a-\u202e\u2066-\u2069]/g, '\u26a0'); }
+  var rowEls = {};
   function renderList() {
-    var hadFocus = listEl.contains(document.activeElement), focusId = hadFocus && document.activeElement.dataset ? document.activeElement.dataset.id : null, toFocus = null;
+    var hadFocus = listEl.contains(document.activeElement), focusId = hadFocus && document.activeElement.dataset ? document.activeElement.dataset.id : null;
     emptyEl.hidden = items.length > 0;
-    listEl.textContent = '';
+    // Rows are keyed by item id and updated in place; only new rows are created.
+    var live = {}, prev = null;
     items.forEach(function (it) {
-      var sev = it.info ? sevOf(it) : 'pending';
-      var li = el('li', { class: 'row sev-' + sev + (it === selected ? ' sel' : ''), tabindex: '0', role: 'option', 'aria-selected': it === selected ? 'true' : 'false', 'data-id': String(it.id) }, [
-        el('span', { class: 'dot', title: sev }),
-        el('span', { class: 'rname', text: label(it.label || it.path) }),
-        el('span', { class: 'rtype', text: it.error ? 'error' : it.info ? it.info.typeName : '…' }),
-        el('span', { class: 'rsize', text: V.fmtSize(it.file.size) })
-      ]);
+      var sev = it.info ? sevOf(it) : 'pending', li = rowEls[it.id];
+      if (!li) {
+        li = el('li', { tabindex: '0', role: 'option', 'data-id': String(it.id) }, [
+          el('span', { class: 'dot' }), el('span', { class: 'rname', text: label(it.label || it.path) }),
+          el('span', { class: 'rtype' }), el('span', { class: 'rsize', text: V.fmtSize(it.file.size) })
+        ]);
+        li.onclick = function () { select(it); };
+        li.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(it); } };
+        rowEls[it.id] = li;
+      }
+      live[it.id] = li;
+      var cls = 'row sev-' + sev + (it === selected ? ' sel' : '');
+      if (li.className !== cls) li.className = cls;
+      li.setAttribute('aria-selected', it === selected ? 'true' : 'false');
+      li.children[0].title = sev;
+      var tt = it.error ? 'error' : it.info ? it.info.typeName : '…';
+      if (li.children[2].textContent !== tt) li.children[2].textContent = tt;
       li.title = it.info ? it.info.reason : '';
-      li.onclick = function () { select(it); };
-      li.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(it); } };
-      if (String(it.id) === focusId) toFocus = li;
-      listEl.appendChild(li);
+      var want = prev ? prev.nextSibling : listEl.firstChild;
+      if (want !== li) listEl.insertBefore(li, want);
+      prev = li;
     });
-    if (toFocus) toFocus.focus();
+    Object.keys(rowEls).forEach(function (k) { if (!live[k]) { if (rowEls[k].parentNode) rowEls[k].parentNode.removeChild(rowEls[k]); delete rowEls[k]; } });
+    if (focusId && live[focusId] && document.activeElement !== live[focusId]) live[focusId].focus();
   }
   function newCtx() {
     var list = [], disposed = false;
@@ -98,7 +110,8 @@
   function showTab(tab) {
     var it = selected, my = ++token, c = newCtx(); renderCtx = c;
     var ctx = { cleanups: c.cleanups, openFile: function (file, lbl) {
-      addFiles([{ file: file, path: file.name, label: lbl }], 0).then(function (added) { if (added[0] && items.indexOf(added[0]) !== -1) select(added[0]); });
+      if (token !== my) return; // the user cleared or moved on while the entry was extracted
+      addFiles([{ file: file, path: file.name, label: lbl }], 0).then(function (added) { if (token === my && added[0] && items.indexOf(added[0]) !== -1) select(added[0]); });
     } };
     paneEl.textContent = 'Loading…';
     var p;
@@ -118,20 +131,21 @@
   };
 
   // ---- intake wiring
-  var depth = 0;
+  var depth = 0, gen = 0;
   window.addEventListener('dragenter', function (e) { e.preventDefault(); depth++; dropEl.classList.add('over'); });
   window.addEventListener('dragleave', function () { depth = Math.max(0, depth - 1); if (!depth) dropEl.classList.remove('over'); });
   window.addEventListener('dragover', function (e) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; });
   window.addEventListener('drop', function (e) {
     e.preventDefault(); depth = 0; dropEl.classList.remove('over');
     say('Reading dropped items…');
-    FDIntake.fromDataTransfer(e.dataTransfer).then(function (r) { return addFiles(r.files, r.skipped); });
+    var g = gen;
+    FDIntake.fromDataTransfer(e.dataTransfer).then(function (r) { if (g === gen) return addFiles(r.files, r.skipped); });
   });
   $('pick').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
   $('pickdir').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
   $('btn-files').onclick = function () { $('pick').click(); };
   $('btn-folder').onclick = function () { $('pickdir').click(); };
-  $('btn-clear').onclick = function () { runCleanups(); items = []; queue.length = 0; selected = null; paneEl.textContent = ''; headEl.textContent = ''; tabsEl.textContent = ''; renderList(); say('Cleared.'); };
+  $('btn-clear').onclick = function () { gen++; runCleanups(); items = []; queue.length = 0; selected = null; paneEl.textContent = ''; headEl.textContent = ''; tabsEl.textContent = ''; renderList(); say('Cleared.'); };
   window.addEventListener('paste', function (e) {
     var fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) addFiles(FDIntake.fromFileList(fs).files, 0);
   });

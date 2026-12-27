@@ -109,15 +109,19 @@
     return rows;
   }
   function csvTable(text, delim) {
-    var rows = parseCSV(text, delim), cap = 2000;
+    var rows = parseCSV(text, delim), cap = 2000, colCap = 200, cellCap = 100000, cells = 0, colTrunc = false;
     var tbl = el('table', { class: 'csvtable' }), head = el('tr');
-    (rows[0] || []).forEach(function (c) { head.appendChild(el('th', { text: c })); });
+    (rows[0] || []).forEach(function (c, ci) { if (ci >= colCap) { colTrunc = true; return; } head.appendChild(el('th', { text: c })); });
     tbl.appendChild(el('thead', null, [head]));
     var body = el('tbody');
-    rows.slice(1, cap + 1).forEach(function (r) { var tr = el('tr'); r.forEach(function (c) { tr.appendChild(el('td', { text: c })); }); body.appendChild(tr); });
+    var shown = 0;
+    rows.slice(1, cap + 1).some(function (r) {
+      if (cells >= cellCap) return true;
+      var tr = el('tr'); r.forEach(function (c, ci) { if (ci >= colCap) { colTrunc = true; return; } cells++; tr.appendChild(el('td', { text: c })); }); body.appendChild(tr); shown++; return false;
+    });
     tbl.appendChild(body);
     var w = el('div', { class: 'csvwrap' }, [tbl]);
-    if (rows.length > cap + 1) w.appendChild(note('Showing first ' + cap + ' of ' + rows.length + ' rows.'));
+    if (shown < rows.length - 1 || colTrunc) w.appendChild(note('Table truncated: showing ' + shown + ' of ' + Math.max(0, rows.length - 1) + ' rows' + (colTrunc ? ' and the first ' + colCap + ' columns' : '') + '. Use Raw for everything.'));
     return w;
   }  function textView(blob, info) {
     var enc = info.encoding || 'utf-8';
@@ -261,22 +265,48 @@
   }
 
   // ---------- Office / documents ----------
-  function xmlText(bytes, paraTag, textTag) {
+  var NS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  var NS_ODF_TEXT = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
+  function parseXml(bytes) {
     var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(bytes), 'application/xml');
     if (doc.getElementsByTagName('parsererror').length) throw new Error('XML parse error');
-    var out = [], paras = doc.getElementsByTagName(paraTag);
+    return doc;
+  }
+  function byLocal(root, name) { return root.getElementsByTagNameNS('*', name); }
+  // Text of an element's own runs, skipping phonetic annotations (rPh).
+  function runsText(node) {
+    var ts = byLocal(node, 't'), s = '';
+    for (var i = 0; i < ts.length; i++) {
+      var p = ts[i].parentNode, skip = false;
+      while (p && p !== node) { if (p.localName === 'rPh') { skip = true; break; } p = p.parentNode; }
+      if (!skip) s += ts[i].textContent;
+    }
+    return s;
+  }
+  function resolveRel(base, target) {
+    if (target.charAt(0) === '/') return target.slice(1);
+    var parts = base.split('/'); parts.pop();
+    target.split('/').forEach(function (seg) { if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg); });
+    return parts.join('/');
+  }
+  function relTarget(relsDoc, id) {
+    var rs = byLocal(relsDoc, 'Relationship');
+    for (var i = 0; i < rs.length; i++) if (rs[i].getAttribute('Id') === id) return rs[i].getAttribute('Target');
+    return null;
+  }
+  function xmlText(bytes, paraTag, textTag) {
+    var doc = parseXml(bytes);
+    var out = [], paras = byLocal(doc, paraTag);
     for (var i = 0; i < paras.length && i < 20000; i++) {
-      var ts = paras[i].getElementsByTagName(textTag), s = '';
+      var ts = byLocal(paras[i], textTag), s = '';
       for (var j = 0; j < ts.length; j++) s += ts[j].textContent;
       out.push(s);
     }
     return out;
   }
   function odfText(bytes) {
-    var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(bytes), 'application/xml');
-    if (doc.getElementsByTagName('parsererror').length) throw new Error('XML parse error');
-    var ps = doc.getElementsByTagName('text:p'), out = [];
-    for (var i = 0; i < ps.length && i < 20000; i++) out.push(ps[i].textContent);
+    var all = parseXml(bytes).getElementsByTagNameNS(NS_ODF_TEXT, '*'), out = [];
+    for (var i = 0; i < all.length && out.length < 20000; i++) if (all[i].localName === 'p' || all[i].localName === 'h') out.push(all[i].textContent);
     return out;
   }
   function zipEntryBytes(blob, name) {
@@ -286,20 +316,36 @@
       return global.FDZip.extract(blob, e);
     });
   }
+  // Slide order comes from presentation.xml's sldIdLst, not from the slideN.xml file names.
+  function pptxSlideOrder(blob, entries) {
+    var byName = {}; entries.forEach(function (e) { byName[e.name] = e; });
+    var fallback = entries.filter(function (e) { return /^ppt\/slides\/slide\d+\.xml$/.test(e.name); }).sort(function (a, b) { return parseInt(a.name.match(/\d+/)[0], 10) - parseInt(b.name.match(/\d+/)[0], 10); });
+    if (!byName['ppt/presentation.xml'] || !byName['ppt/_rels/presentation.xml.rels']) return Promise.resolve(fallback);
+    return Promise.all([global.FDZip.extract(blob, byName['ppt/presentation.xml']), global.FDZip.extract(blob, byName['ppt/_rels/presentation.xml.rels'])]).then(function (x) {
+      var ids = byLocal(parseXml(x[0]), 'sldId'), rels = parseXml(x[1]), out = [];
+      for (var i = 0; i < ids.length; i++) {
+        var tg = relTarget(rels, ids[i].getAttributeNS(NS_REL, 'id')), e = tg && byName[resolveRel('ppt/presentation.xml', tg)];
+        if (e) out.push(e);
+      }
+      return out.length ? out : fallback;
+    }).catch(function () { return fallback; });
+  }
+  function pptxText(blob, slides) {
+    var budget = 32 * 1024 * 1024, out = [], chain = Promise.resolve();
+    slides.forEach(function (e, i) {
+      chain = chain.then(function () {
+        budget -= e.size; if (budget < 0) throw new Error('slides exceed the 32 MB extraction limit');
+        return global.FDZip.extract(blob, e).then(function (b) { out = out.concat(['— Slide ' + (i + 1) + ' —'], xmlText(b, 'p', 't')); });
+      });
+    });
+    return chain.then(function () { return out; });
+  }
   function docView(blob, info, ctx) {
     var id = info.id, p;
-    if (id === 'docx') p = zipEntryBytes(blob, 'word/document.xml').then(function (b) { return xmlText(b, 'w:p', 'w:t'); });
+    if (id === 'docx') p = zipEntryBytes(blob, 'word/document.xml').then(function (b) { return xmlText(b, 'p', 't'); });
     else if (id === 'odf') p = zipEntryBytes(blob, 'content.xml').then(function (b) { return odfText(b); });
     else if (id === 'pptx') p = global.FDZip.list(blob).then(function (r) {
-      var slides = r.entries.filter(function (e) { return /^ppt\/slides\/slide\d+\.xml$/.test(e.name); }).sort(function (a, b) { return parseInt(a.name.match(/\d+/)[0], 10) - parseInt(b.name.match(/\d+/)[0], 10); }).slice(0, 200);
-      var budget = 32 * 1024 * 1024, out = [], chain = Promise.resolve();
-      slides.forEach(function (e, i) {
-        chain = chain.then(function () {
-          budget -= e.size; if (budget < 0) throw new Error('slides exceed the 32 MB extraction limit');
-          return global.FDZip.extract(blob, e).then(function (b) { out = out.concat(['— Slide ' + (i + 1) + ' —'], xmlText(b, 'a:p', 'a:t')); });
-        });
-      });
-      return chain.then(function () { return out; });
+      return pptxSlideOrder(blob, r.entries).then(function (slides) { return pptxText(blob, slides.slice(0, 200)); });
     });
     else if (id === 'xlsx') p = xlsxRows(blob);
     else if (id === 'rtf') p = readText(blob).then(function (t) { return t.replace(/\\par[d]?/g, '\n').replace(/\{\\\*[^{}]*\}/g, '').replace(/\\'[0-9a-f]{2}/g, '?').replace(/\\[a-z]+-?\d* ?/gi, '').replace(/[{}]/g, '').split(/\n/); });
@@ -317,17 +363,17 @@
       return firstSheetName(blob, byName).then(function (sname) {
       var sheet = byName[sname]; if (!sheet) throw new Error('worksheet not found');
       return Promise.all([byName['xl/sharedStrings.xml'] ? global.FDZip.extract(blob, byName['xl/sharedStrings.xml']) : Promise.resolve(null), global.FDZip.extract(blob, sheet)]).then(function (x) {
-        var shared = x[0] ? xmlText(x[0], 'si', 't') : [];
-        var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[1]), 'application/xml');
-        var rows = doc.getElementsByTagName('row'), out = ['Sheet 1 (first 500 rows, values only):'];
+        var shared = x[0] ? Array.prototype.map.call(byLocal(parseXml(x[0]), 'si'), runsText) : [];
+        var doc = parseXml(x[1]);
+        var rows = byLocal(doc, 'row'), out = ['Sheet 1 (first 500 rows, values only):'];
         for (var i = 0; i < rows.length && i < 500; i++) {
-          var cells = rows[i].getElementsByTagName('c'), vals = [];
+          var cells = byLocal(rows[i], 'c'), vals = [];
           for (var j = 0; j < cells.length; j++) {
             var ref = /^([A-Z]+)/.exec(cells[j].getAttribute('r') || '');
             if (ref) { var col = 0; for (var q = 0; q < ref[1].length; q++) col = col * 26 + ref[1].charCodeAt(q) - 64; col--; if (col < 16384) while (vals.length < col) vals.push(''); }
-            var v = cells[j].getElementsByTagName('v')[0], t = cells[j].getAttribute('t');
-            var is = cells[j].getElementsByTagName('t')[0];
-            vals.push(t === 's' && v ? (shared[+v.textContent] || '') : v ? v.textContent : is ? is.textContent : '');
+            var v = byLocal(cells[j], 'v')[0], t = cells[j].getAttribute('t');
+            var is = byLocal(cells[j], 'is')[0];
+            vals.push(t === 's' && v ? (shared[+v.textContent] || '') : t === 'inlineStr' && is ? runsText(is) : v ? v.textContent : is ? runsText(is) : '');
           }
           out.push(vals.join('\t'));
         }
@@ -339,13 +385,9 @@
   function firstSheetName(blob, byName) {
     if (!byName['xl/workbook.xml'] || !byName['xl/_rels/workbook.xml.rels']) return Promise.resolve('xl/worksheets/sheet1.xml');
     return Promise.all([global.FDZip.extract(blob, byName['xl/workbook.xml']), global.FDZip.extract(blob, byName['xl/_rels/workbook.xml.rels'])]).then(function (x) {
-      var wb = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[0]), 'application/xml');
-      var rel = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(x[1]), 'application/xml');
-      var sh = wb.getElementsByTagName('sheet')[0]; if (!sh) return 'xl/worksheets/sheet1.xml';
-      var rid = sh.getAttribute('r:id') || sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
-      var rs = rel.getElementsByTagName('Relationship');
-      for (var i = 0; i < rs.length; i++) if (rs[i].getAttribute('Id') === rid) { var tg = rs[i].getAttribute('Target'); return tg.charAt(0) === '/' ? tg.slice(1) : 'xl/' + tg; }
-      return 'xl/worksheets/sheet1.xml';
+      var sh = byLocal(parseXml(x[0]), 'sheet')[0]; if (!sh) return 'xl/worksheets/sheet1.xml';
+      var tg = relTarget(parseXml(x[1]), sh.getAttributeNS(NS_REL, 'id'));
+      return tg ? resolveRel('xl/workbook.xml', tg) : 'xl/worksheets/sheet1.xml';
     });
   }
 

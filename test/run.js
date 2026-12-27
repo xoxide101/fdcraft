@@ -117,6 +117,22 @@ t('zip: archive comment containing an EOCD signature is skipped', async () => {
   const r = await Z.list(new Blob([mkZip('a.txt', 'x', { comment: fake.toString('latin1') })]));
   assert.strictEqual(r.entries[0].name, 'a.txt');
 });
+t('zip: comment ending in an all-zero EOCD does not hide entries', async () => {
+  const fake = Buffer.concat([Buffer.from([0x50, 0x4b, 5, 6]), Buffer.alloc(18)]);
+  const z = mkZip('a.txt', 'x', { comment: fake.toString('latin1') });
+  const r = await Z.list(new Blob([z]));
+  assert.strictEqual(r.entries.length, 1);
+  assert.strictEqual(an(cat(z), 'a.zip').id, 'zip');
+});
+t('zip: legacy CP437 names are decoded', () => {
+  assert.strictEqual(Z.decodeName(Uint8Array.from([0x63, 0x61, 0x66, 0x82]), 0), 'caf\u00e9');
+});
+t('AVIF with generic mif1 brand is AVIF; AAC ADTS is audio', () => {
+  const ftyp = (brand, compat) => cat(B(0, 0, 0, 24), ascii('ftyp' + brand), B(0, 0, 0, 0), ascii(compat));
+  assert.strictEqual(an(ftyp('mif1', 'avifmif1'), 'a.avif').id, 'avif');
+  assert.strictEqual(an(ftyp('mif1', 'mif1heic'), 'a.heic').id, 'heic');
+  assert.strictEqual(an(pad(B(0xff, 0xf1, 0x50, 0x80), 64), 'a.aac').id, 'aac');
+});
 t('zip: CRC mismatch is rejected', async () => {
   const b = new Blob([mkZip('a.txt', 'abcdef', { badCrc: true })]);
   const r = await Z.list(b);

@@ -80,8 +80,14 @@
         var lw = big ? 8 : 4;
         return blob.slice(pos, pos + lw).arrayBuffer().then(function (lb) {
           var l = new Uint8Array(lb), lmLen = big ? u32(l, 4) : u32(l, 0);
-          pos += lw + lmLen;
-          return readSlice(blob, pos, 2).then(function (cb2) { return { pos: pos, comp: u16(cb2, 0) }; });
+          var secStart = pos + lw, end = secStart + lmLen;
+          pos = end;
+          // A negative layer count means the first extra channel is the merged-image transparency.
+          var peek = lmLen >= lw + 2 ? readSlice(blob, secStart, lw + 2) : Promise.resolve(null);
+          return peek.then(function (pk) {
+            var mergedAlpha = !!pk && (big ? u32(pk, 4) : u32(pk, 0)) >= 2 && (pk[lw] & 0x80) !== 0;
+            return readSlice(blob, end, 2).then(function (cb2) { meta.mergedAlpha = mergedAlpha; return { pos: end, comp: u16(cb2, 0) }; });
+          });
         });
       });
     }).then(function (st) {
@@ -99,7 +105,7 @@
         });
       }
       if (st.comp !== 1) throw new Error('Composite uses compression ' + st.comp + ' (ZIP) which is not decoded yet.');
-      var cw = big ? 4 : 2, rows = ch * h, tableAll = meta.channels * h * cw, maxRow = w + Math.ceil(w / 128) + 2;
+      var cw = big ? 4 : 2, rows = ch * h, tableAll = meta.channels * h * cw, maxRow = 2 * w + 2; // PackBits worst case: one-byte literal packets (2 bytes per pixel)
       if (p + tableAll > size) throw new Error('PSD is truncated: RLE row table is incomplete.');
       return readSlice(blob, p, rows * cw).then(function (tb) {
         var counts = new Array(rows), total = 0, i;
@@ -121,12 +127,12 @@
         });
       });
     }).then(function (planes) {
-      var w = meta.width, h = meta.height;
+      var w = meta.width, h = meta.height, alphaOK = meta.mergedAlpha;
       var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
       var ctx = cv.getContext('2d'), img = ctx.createImageData(w, h), px = img.data, n2 = w * h, j;
       for (j = 0; j < n2; j++) {
-        if (meta.mode === 1) { px[j * 4] = px[j * 4 + 1] = px[j * 4 + 2] = planes[0][j]; px[j * 4 + 3] = planes.length > 1 ? planes[1][j] : 255; }
-        else { px[j * 4] = planes[0][j]; px[j * 4 + 1] = planes[1][j]; px[j * 4 + 2] = planes[2][j]; px[j * 4 + 3] = planes.length > 3 ? planes[3][j] : 255; }
+        if (meta.mode === 1) { px[j * 4] = px[j * 4 + 1] = px[j * 4 + 2] = planes[0][j]; px[j * 4 + 3] = planes.length > 1 && alphaOK ? planes[1][j] : 255; }
+        else { px[j * 4] = planes[0][j]; px[j * 4 + 1] = planes[1][j]; px[j * 4 + 2] = planes[2][j]; px[j * 4 + 3] = planes.length > 3 && alphaOK ? planes[3][j] : 255; }
       }
       ctx.putImageData(img, 0, 0);
       return { canvas: cv, width: w, height: h, label: 'Flattened composite stored in the file (' + w + '×' + h + '). Layers, text and effects are not re-rendered.', tier: 'Exact composite' };

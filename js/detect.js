@@ -53,11 +53,20 @@
 
   // Entry names from the central directory (in the file tail) when it is inside the tail window,
   // otherwise by walking local headers from the start of the file.
+  function cdInTail(tail, i, size) {
+    var cdOff = u32le(tail, i + 16), base = size - tail.length, cnt = u16le(tail, i + 10);
+    var at = base + i;
+    if (cnt === 0) return u32le(tail, i + 12) === 0 && cdOff === at;
+    if (cdOff + u32le(tail, i + 12) > at) return false;
+    if (cdOff < base) return true;
+    return cdOff - base + 4 <= tail.length && u32le(tail, cdOff - base) === 0x02014b50;
+  }
+
   function zipNames(head, tail, size) {
     var names = [], dec = new TextDecoder('utf-8'), i, p;
     if (tail && tail.length >= 22) {
       for (i = tail.length - 22; i >= 0; i--) {
-        if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 5 && tail[i + 3] === 6 && i + 22 + u16le(tail, i + 20) === tail.length) break;
+        if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 5 && tail[i + 3] === 6 && i + 22 + u16le(tail, i + 20) === tail.length && cdInTail(tail, i, size)) break;
       }
       if (i >= 0) {
         var cdOff = u32le(tail, i + 16), base = size - tail.length;
@@ -127,6 +136,8 @@
 
   function detectFtyp(b) {
     var brand = str(b, 8, 4);
+    var compat = str(b, 16, Math.max(0, Math.min(b.length - 16, 64)));
+    if (/^(mif1|msf1)/.test(brand) && /avi[fs]/.test(compat)) return T('avif', 'AVIF image', 'image', 'image/avif', ['avif'], 'ISO-BMFF brand "' + brand + '" with AVIF compatible brand');
     if (/^(heic|heix|hevc|heim|heis|mif1|msf1)/.test(brand)) return T('heic', 'HEIC/HEIF image', 'image', 'image/heic', ['heic', 'heif'], 'ISO-BMFF brand "' + brand + '"');
     if (/^avi[fs]/.test(brand)) return T('avif', 'AVIF image', 'image', 'image/avif', ['avif'], 'ISO-BMFF brand "' + brand + '"');
     if (/^(M4A |M4B )/.test(brand)) return T('m4a', 'M4A audio', 'audio', 'audio/mp4', ['m4a', 'm4b'], 'ISO-BMFF brand "' + brand + '"');
@@ -167,9 +178,10 @@
 
   var TEXTUAL = ['text', 'code', 'data'];
 
-  function sniffText(b, size, ext) {
+  function sniffText(b, size, ext, enc) {
     var s = '';
-    try { s = new TextDecoder('utf-8').decode(b.subarray(0, 4096)); } catch (e) { s = latin1(b.subarray(0, 4096)); }
+    enc = enc || 'utf-8';
+    try { s = new TextDecoder(enc).decode(b.subarray(0, enc === 'utf-8' ? 4096 : 8192)); } catch (e) { s = latin1(b.subarray(0, 4096)); }
     s = s.replace(/^\ufeff/, '');
     var t = s.replace(/^\s+/, '');
     var lower = t.slice(0, 600).toLowerCase();
@@ -185,7 +197,7 @@
     if (t.indexOf('BEGIN:VCARD') === 0) return T('vcf', 'vCard', 'data', 'text/vcard', ['vcf'], 'Text starting with BEGIN:VCARD');
     if (t.indexOf('#!') === 0) return T('script', 'Script (shebang)', 'code', 'text/x-script', ['sh', 'py', 'pl', 'rb'], 'Text starting with #!');
     if ((t[0] === '{' || t[0] === '[') && size <= b.length) {
-      try { JSON.parse(new TextDecoder('utf-8').decode(b)); return T('json', 'JSON', 'data', 'application/json', ['json', 'geojson'], 'Parses as JSON'); } catch (e) { /* fall through */ }
+      try { JSON.parse(new TextDecoder(enc).decode(b)); return T('json', 'JSON', 'data', 'application/json', ['json', 'geojson'], 'Parses as JSON'); } catch (e) { /* fall through */ }
     }
     var hint = S.EXT_HINTS[ext];
     if (hint && TEXTUAL.indexOf(hint[1]) !== -1) {
@@ -246,12 +258,13 @@
         return T(s.id, s.name, s.category, s.mime, s.exts, 'Magic bytes ' + Array.prototype.map.call(s.bytes.subarray(0, 8), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(' ') + ' at offset ' + s.off);
       }
     }
+    if (b[0] === 0xff && (b[1] & 0xf6) === 0xf0 && ((b[2] >> 2) & 15) < 13 && (ext === 'aac' || ext === 'adts')) return T('aac', 'AAC audio (ADTS)', 'audio', 'audio/aac', ['aac'], 'ADTS frame sync + .aac extension', 'medium');
     if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && (b[1] & 0x06) !== 0 && (ext === 'mp3' || ext === 'mpga')) return T('mp3', 'MP3 audio', 'audio', 'audio/mpeg', ['mp3'], 'MPEG frame sync + ".mp3" extension', 'medium');
 
     if (b.length > 262 && str(b, 257, 5) === 'ustar') return T('tar', 'TAR archive', 'archive', 'application/x-tar', ['tar'], '"ustar" at offset 257');
     var tk = textKind(b, size, ext);
     if (!tk.text && b.length > 1024 && str(b, 0, 1024).indexOf('%PDF-') !== -1) return T('pdf', 'PDF document', 'document', 'application/pdf', ['pdf'], 'PDF header within the first 1 KB', 'medium');
-    if (tk.text) { var tx = sniffText(b, size, ext); tx.encoding = tk.encoding; return tx; }
+    if (tk.text) { var tx = sniffText(b, size, ext, tk.encoding); tx.encoding = tk.encoding; return tx; }
 
     var hint = S.EXT_HINTS[ext];
     if (hint) { var hh = T('ext-' + ext, hint[0] + ' (unverified)', hint[1], 'application/octet-stream', [ext], 'No matching signature; type guessed from extension only', 'low'); hh.sig = false; return hh; }
@@ -322,7 +335,7 @@
     return file.slice(0, HEAD_BYTES).arrayBuffer().then(function (buf) {
       var head = new Uint8Array(buf);
       var isZip = head[0] === 0x50 && head[1] === 0x4b && file.size > HEAD_BYTES;
-      var tailP = isZip ? file.slice(file.size - 262144).arrayBuffer().then(function (tb) { return new Uint8Array(tb); }) : Promise.resolve(null);
+      var tailP = isZip ? file.slice(Math.max(0, file.size - 262144)).arrayBuffer().then(function (tb) { return new Uint8Array(tb); }) : Promise.resolve(null);
       return tailP.then(function (tail) {
         var r = analyzeBytes(head, file.name, file.size, tail);
         r.lastModified = file.lastModified;
