@@ -223,6 +223,7 @@
   // ---------- Fonts ----------
   function fontView(blob, info, ctx) {
     var fam = 'fd-' + Math.random().toString(36).slice(2);
+    if (blob.size > 64 * 1024 * 1024) return Promise.reject(new Error('Font is larger than 64 MB; preview skipped. Use Hex or Hashes.'));
     return blob.arrayBuffer().then(function (buf) { return new FontFace(fam, buf).load(); }).then(function (face) {
       document.fonts.add(face);
       ctx.cleanups.push(function () { document.fonts.delete(face); });
@@ -268,6 +269,7 @@
   var NS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   var NS_ODF_TEXT = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
   function parseXml(bytes) {
+    if (bytes.length > 32 * 1024 * 1024) throw new Error('XML part is larger than 32 MB; skipped.');
     var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(bytes), 'application/xml');
     if (doc.getElementsByTagName('parsererror').length) throw new Error('XML parse error');
     return doc;

@@ -42,7 +42,10 @@
     var items = dt.items ? Array.prototype.slice.call(dt.items) : [];
     var hasEntries = items.length && typeof items[0].webkitGetAsEntry === 'function';
     if (!hasEntries) {
-      Array.prototype.forEach.call(dt.files || [], function (f) { state.files.push({ file: f, path: f.name }); });
+      Array.prototype.forEach.call(dt.files || [], function (f) {
+        if (state.count >= MAX_ENTRIES) { state.skipped++; return; }
+        state.count++; state.files.push({ file: f, path: f.name });
+      });
       return Promise.resolve(state);
     }
     // webkitGetAsEntry must be called synchronously during the event.
@@ -50,14 +53,18 @@
     return entries.reduce(function (p, e) {
       return p.then(function () {
         if (e.entry) return walk(e.entry, '', 0, state);
-        if (e.file) state.files.push({ file: e.file, path: e.file.name });
+        if (e.file) {
+          if (state.count >= MAX_ENTRIES) { state.skipped++; return; }
+          state.count++; state.files.push({ file: e.file, path: e.file.name });
+        }
       });
     }, Promise.resolve()).then(function () { return state; });
   }
 
   function fromFileList(list) {
-    var files = Array.prototype.map.call(list, function (f) { return { file: f, path: f.webkitRelativePath || f.name }; });
-    return { files: files, skipped: 0 };
+    var all = Array.prototype.slice.call(list, 0, MAX_ENTRIES);
+    var files = all.map(function (f) { return { file: f, path: f.webkitRelativePath || f.name }; });
+    return { files: files, skipped: list.length - all.length };
   }
 
   global.FDIntake = { fromDataTransfer: fromDataTransfer, fromFileList: fromFileList };
