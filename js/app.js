@@ -141,13 +141,13 @@
     var g = gen;
     FDIntake.fromDataTransfer(e.dataTransfer).then(function (r) { if (g === gen) return addFiles(r.files, r.skipped); });
   });
-  $('pick').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
-  $('pickdir').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, 0); e.target.value = ''; };
+  $('pick').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, r.skipped); e.target.value = ''; };
+  $('pickdir').onchange = function (e) { var r = FDIntake.fromFileList(e.target.files); addFiles(r.files, r.skipped); e.target.value = ''; };
   $('btn-files').onclick = function () { $('pick').click(); };
   $('btn-folder').onclick = function () { $('pickdir').click(); };
   $('btn-clear').onclick = function () { gen++; runCleanups(); items = []; queue.length = 0; selected = null; paneEl.textContent = ''; headEl.textContent = ''; tabsEl.textContent = ''; renderList(); say('Cleared.'); };
   window.addEventListener('paste', function (e) {
-    var fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) addFiles(FDIntake.fromFileList(fs).files, 0);
+    var fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) { var pr = FDIntake.fromFileList(fs); addFiles(pr.files, pr.skipped); }
   });
 
   window.FDApp = { addFiles: addFiles, _items: function () { return items; } };
